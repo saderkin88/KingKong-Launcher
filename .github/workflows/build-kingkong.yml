@@ -19,6 +19,32 @@ jobs:
           sed -i 's/-e WINEDEBUG=-all/-e WINEDEBUG=-all -e BOX64_LOG=1 -e BOX64_DLSYM_ERROR=1 -e BOX64_LD_LIBRARY_PATH=\/usr\/lib\/box64-x86_64-linux-gnu:\/opt\/wine\/lib\/wine\/x86_64-unix/' tools/build/build-guest.sh
           grep -F 'COPY --from=boxbuild /src/box64/x64lib/' tools/build/Dockerfile
           grep -F 'BOX64_LOG=1' tools/build/build-guest.sh
+      - name: Fix and test rootfs packer
+        run: |
+          python3 - <<'PYFIX'
+          from pathlib import Path
+          import subprocess, tempfile, zipfile
+          p = Path('tools/pack_rootfs.py')
+          s = p.read_text()
+          old = '            rel=f.relative_to(root).as_posix()\n'
+          assert s.count(old) == 1
+          extra = "            if rel.startswith('var/lib/dpkg/info/') and ':' in rel:\n                print('Skipping Debian package metadata:', rel)\n                continue\n"
+          p.write_text(s.replace(old, old + extra))
+          with tempfile.TemporaryDirectory() as tmp:
+              root = Path(tmp) / 'rootfs'
+              out = Path(tmp) / 'test.zip'
+              for name in ('usr/local/bin/box64', 'opt/wine/bin/wine64', 'usr/bin/env', 'var/lib/dpkg/info/gcc-12-base:arm64.list', 'var/lib/dpkg/info/keep.list'):
+                  f = root / name
+                  f.parent.mkdir(parents=True, exist_ok=True)
+                  f.write_text('test')
+              subprocess.run(['python3', str(p), str(root), str(out)], check=True)
+              with zipfile.ZipFile(out) as z:
+                  assert 'var/lib/dpkg/info/gcc-12-base:arm64.list' not in z.namelist()
+                  assert 'var/lib/dpkg/info/keep.list' in z.namelist()
+              (root / 'bad:name').touch()
+              assert subprocess.run(['python3', str(p), str(root), str(out)], capture_output=True).returncode != 0
+          print('Packer regression tests passed')
+          PYFIX
       - name: Build native ARM64 guest and execute Windows PE64
         run: bash tools/build/build-guest.sh
       - uses: actions/upload-artifact@v4
@@ -43,6 +69,17 @@ jobs:
         run: |
           unzip -q PCGameLauncher-v0.6.0-KingKong-source.zip -d /tmp/kingkong-project
           cp -a /tmp/kingkong-project/PCGameLauncher-v0.6.0-KingKong/. .
+      - name: Set tested Box64 library path in Android launcher
+        run: |
+          python3 - <<'PYFIX'
+          from pathlib import Path
+          p = Path('app/src/main/java/dev/pclauncher/core/RuntimeCommand.java')
+          s = p.read_text()
+          old = '"BOX64_PATH=/opt/wine/bin:/usr/local/bin:/usr/bin:/bin"'
+          assert s.count(old) == 1
+          new = old + ',"BOX64_LD_LIBRARY_PATH=/usr/lib/box64-x86_64-linux-gnu:/opt/wine/lib/wine/x86_64-unix"'
+          p.write_text(s.replace(old, new))
+          PYFIX
       - uses: actions/download-artifact@v4
         with:
           name: KingKong-tested-guest
