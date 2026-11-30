@@ -13,6 +13,12 @@ jobs:
         run: |
           unzip -q PCGameLauncher-v0.6.0-KingKong-source.zip -d /tmp/kingkong-project
           cp -a /tmp/kingkong-project/PCGameLauncher-v0.6.0-KingKong/. .
+      - name: Fix Box64 libraries and enable diagnostics
+        run: |
+          sed -i '/^COPY --from=boxbuild .*box64-LICENSE/a COPY --from=boxbuild /src/box64/x64lib/ /usr/lib/box64-x86_64-linux-gnu/' tools/build/Dockerfile
+          sed -i 's/-e WINEDEBUG=-all/-e WINEDEBUG=-all -e BOX64_LOG=1 -e BOX64_DLSYM_ERROR=1 -e BOX64_LD_LIBRARY_PATH=\/usr\/lib\/box64-x86_64-linux-gnu:\/opt\/wine\/lib\/wine\/x86_64-unix/' tools/build/build-guest.sh
+          grep -F 'COPY --from=boxbuild /src/box64/x64lib/' tools/build/Dockerfile
+          grep -F 'BOX64_LOG=1' tools/build/build-guest.sh
       - name: Build native ARM64 guest and execute Windows PE64
         run: bash tools/build/build-guest.sh
       - uses: actions/upload-artifact@v4
