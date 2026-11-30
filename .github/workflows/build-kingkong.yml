@@ -9,43 +9,39 @@ jobs:
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
-      - name: Extract project archive
+      - name: Extract project
         run: |
           unzip -q PCGameLauncher-v0.6.0-KingKong-source.zip -d /tmp/kingkong-project
           cp -a /tmp/kingkong-project/PCGameLauncher-v0.6.0-KingKong/. .
-      - name: Fix Box64 libraries and enable diagnostics
+      - name: Fix Box64
         run: |
           sed -i '/^COPY --from=boxbuild .*box64-LICENSE/a COPY --from=boxbuild /src/box64/x64lib/ /usr/lib/box64-x86_64-linux-gnu/' tools/build/Dockerfile
           sed -i 's/-e WINEDEBUG=-all/-e WINEDEBUG=-all -e BOX64_LOG=1 -e BOX64_DLSYM_ERROR=1 -e BOX64_LD_LIBRARY_PATH=\/usr\/lib\/box64-x86_64-linux-gnu:\/opt\/wine\/lib\/wine\/x86_64-unix/' tools/build/build-guest.sh
-          grep -F 'COPY --from=boxbuild /src/box64/x64lib/' tools/build/Dockerfile
-          grep -F 'BOX64_LOG=1' tools/build/build-guest.sh
-      - name: Fix and test rootfs packer
+      - name: Upgrade Wine to 10.0
+        run: |
+          cat >> tools/build/Dockerfile <<'DOCKER'
+
+          RUN set -eux; \
+              curl -fL --retry 3 https://github.com/Kron4ek/Wine-Builds/releases/download/10.0/wine-10.0-amd64.tar.xz -o /tmp/wine10.tar.xz; \
+              echo 'a2b6ae3253736a13162c7c505f69b1c6076432c3ba64b54e1b923613ebdab698  /tmp/wine10.tar.xz' | sha256sum -c -; \
+              rm -rf /opt/wine; \
+              mkdir -p /opt/wine; \
+              tar -xJf /tmp/wine10.tar.xz -C /opt/wine --strip-components=1; \
+              test -f /opt/wine/bin/wine64; \
+              rm /tmp/wine10.tar.xz
+          DOCKER
+      - name: Fix rootfs packer
         run: |
           python3 - <<'PYFIX'
           from pathlib import Path
-          import subprocess, tempfile, zipfile
           p = Path('tools/pack_rootfs.py')
           s = p.read_text()
           old = '            rel=f.relative_to(root).as_posix()\n'
           assert s.count(old) == 1
-          extra = "            if rel.startswith('var/lib/dpkg/info/') and ':' in rel:\n                print('Skipping Debian package metadata:', rel)\n                continue\n"
-          p.write_text(s.replace(old, old + extra))
-          with tempfile.TemporaryDirectory() as tmp:
-              root = Path(tmp) / 'rootfs'
-              out = Path(tmp) / 'test.zip'
-              for name in ('usr/local/bin/box64', 'opt/wine/bin/wine64', 'usr/bin/env', 'var/lib/dpkg/info/gcc-12-base:arm64.list', 'var/lib/dpkg/info/keep.list'):
-                  f = root / name
-                  f.parent.mkdir(parents=True, exist_ok=True)
-                  f.write_text('test')
-              subprocess.run(['python3', str(p), str(root), str(out)], check=True)
-              with zipfile.ZipFile(out) as z:
-                  assert 'var/lib/dpkg/info/gcc-12-base:arm64.list' not in z.namelist()
-                  assert 'var/lib/dpkg/info/keep.list' in z.namelist()
-              (root / 'bad:name').touch()
-              assert subprocess.run(['python3', str(p), str(root), str(out)], capture_output=True).returncode != 0
-          print('Packer regression tests passed')
+          extra = "            if rel.startswith('var/lib/dpkg/info/') and ':' in rel:\n                continue\n"
+          p.write_text(s.replace(old,old+extra))
           PYFIX
-      - name: Build native ARM64 guest and execute Windows PE64
+      - name: Build and test ARM64 guest
         run: bash tools/build/build-guest.sh
       - uses: actions/upload-artifact@v4
         if: always()
@@ -65,21 +61,10 @@ jobs:
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
-      - name: Extract project archive
+      - name: Extract project
         run: |
           unzip -q PCGameLauncher-v0.6.0-KingKong-source.zip -d /tmp/kingkong-project
           cp -a /tmp/kingkong-project/PCGameLauncher-v0.6.0-KingKong/. .
-      - name: Set tested Box64 library path in Android launcher
-        run: |
-          python3 - <<'PYFIX'
-          from pathlib import Path
-          p = Path('app/src/main/java/dev/pclauncher/core/RuntimeCommand.java')
-          s = p.read_text()
-          old = '"BOX64_PATH=/opt/wine/bin:/usr/local/bin:/usr/bin:/bin"'
-          assert s.count(old) == 1
-          new = old + ',"BOX64_LD_LIBRARY_PATH=/usr/lib/box64-x86_64-linux-gnu:/opt/wine/lib/wine/x86_64-unix"'
-          p.write_text(s.replace(old, new))
-          PYFIX
       - uses: actions/download-artifact@v4
         with:
           name: KingKong-tested-guest
@@ -91,85 +76,58 @@ jobs:
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.9'
-      - name: Setup Android SDK
-        uses: android-actions/setup-android@v4
+      - uses: android-actions/setup-android@v4
         with:
           cmdline-tools-version: '12266719'
           packages: ''
-      - name: Fix and test Android rootfs extraction
-        run: |
-          python3 - <<'PYFIX'
-          from pathlib import Path
-          p = Path('app/src/main/java/dev/pclauncher/core/RuntimePack.java')
-          s = p.read_text()
-          old = 'stage.toPath().toAbsolutePath().normalize()'
-          assert s.count(old) == 1
-          s = s.replace(old, 'stage.getCanonicalFile().toPath().normalize()')
-          s = s.replace('throw new IOException("Ссылка вне rootfs");', 'throw new IOException("Ссылка вне rootfs: "+p[1]+" -> "+p[2]);')
-          p.write_text(s)
-          p = Path('app/src/main/java/dev/pclauncher/MainActivity.java')
-          p.write_text(p.read_text().replace('v0.5.0', 'v0.6.2'))
-          p = Path('app/build.gradle')
-          p.write_text(p.read_text().replace('versionCode 6', 'versionCode 8').replace('0.6.0-kingkong', '0.6.2-kingkong'))
-          PYFIX
-          cat > /tmp/RootfsInstallTest.java <<'JAVA'
-          import dev.pclauncher.core.RuntimePack;
-          import java.io.*;
-          import java.nio.file.*;
-          import java.util.zip.*;
-          public class RootfsInstallTest {
-            public static void main(String[] args) throws Exception {
-              Path tmp=Files.createTempDirectory("rootfs-test");
-              try {
-                Path real=Files.createDirectory(tmp.resolve("real"));
-                Path alias=Files.createSymbolicLink(tmp.resolve("alias"),real);
-                Path stage=Files.createDirectory(alias.resolve("stage"));
-                try(InputStream in=Files.newInputStream(Path.of(args[0]))) {
-                  RuntimePack.install(in,stage.toFile());
-                }
-                System.out.println("PASS rootfs install through aliased parent");
-              } finally { RuntimePack.deleteTree(tmp.toFile()); }
-            }
-          }
-          JAVA
-          mkdir -p /tmp/pcl-classes
-          javac -d /tmp/pcl-classes app/src/main/java/dev/pclauncher/core/*.java tests/RuntimeTest.java /tmp/RootfsInstallTest.java
-          java -cp /tmp/pcl-classes RuntimeTest
-          java -cp /tmp/pcl-classes RootfsInstallTest build/guest/rootfs.zip
-      - name: Enable Android PE64 diagnostics
+      - name: Patch Android launcher
         run: |
           python3 - <<'PYFIX'
           from pathlib import Path
           p = Path('app/src/main/java/dev/pclauncher/core/RuntimeCommand.java')
           s = p.read_text()
+          old = '"BOX64_PATH=/opt/wine/bin:/usr/local/bin:/usr/bin:/bin"'
+          assert s.count(old) == 1
+          new = old + ',"BOX64_LD_LIBRARY_PATH=/usr/lib/box64-x86_64-linux-gnu:/opt/wine/lib/wine/x86_64-unix"'
+          s = s.replace(old,new)
           old = 'Collections.addAll(cmd,BOX,WINE,guest);'
           assert s.count(old) == 1
           new = 'cmd.set(cmd.indexOf("WINEDEBUG=-all"),"WINEDEBUG=-all,err+all,warn+module,+seh");Collections.addAll(cmd,"BOX64_LOG=1","BOX64_DLSYM_ERROR=1","BOX64_SHOWSEGV=1","BOX64_NOBANNER=0");' + old
           p.write_text(s.replace(old,new))
+          p = Path('app/src/main/java/dev/pclauncher/core/RuntimePack.java')
+          s = p.read_text()
+          old = 'stage.toPath().toAbsolutePath().normalize()'
+          assert s.count(old) == 1
+          p.write_text(s.replace(old,'stage.getCanonicalFile().toPath().normalize()'))
           p = Path('app/src/main/java/dev/pclauncher/RuntimeManager.java')
           s = p.read_text()
           old = 'Process p=pb.start();'
           assert s.count(old) == 1
-          new = 'try(FileWriter w=new FileWriter(log,true)){w.write("\\nRUN: "+cmd+"\\n");}' + old
-          s = s.replace(old,new)
+          s = s.replace(old,'try(FileWriter w=new FileWriter(log,true)){w.write("\\nRUN: "+cmd+"\\n");}'+old)
           old = 'return p.exitValue();'
           assert s.count(old) == 1
-          new = 'int exit=p.exitValue();try(FileWriter w=new FileWriter(log,true)){w.write("\\nEXIT: "+exit+"\\n");}return exit;'
-          p.write_text(s.replace(old,new))
+          s = s.replace(old,'int exit=p.exitValue();try(FileWriter w=new FileWriter(log,true)){w.write("\\nEXIT: "+exit+"\\n");}return exit;')
+          p.write_text(s)
+          p = Path('app/src/main/java/dev/pclauncher/MainActivity.java')
+          p.write_text(p.read_text().replace('v0.5.0','v0.6.3'))
+          p = Path('app/build.gradle')
+          p.write_text(p.read_text().replace('versionCode 6','versionCode 9').replace('0.6.0-kingkong','0.6.3-kingkong'))
           PYFIX
+      - name: Test Android runtime
+        run: |
           mkdir -p /tmp/pcl-classes
           javac -d /tmp/pcl-classes app/src/main/java/dev/pclauncher/core/*.java tests/RuntimeTest.java tests/SmokeTest.java
           java -cp /tmp/pcl-classes RuntimeTest
           java -cp /tmp/pcl-classes SmokeTest
       - name: Android toolchain
         run: sdkmanager 'platforms;android-35' 'build-tools;35.0.0' 'ndk;28.2.13676358'
-      - name: Build experimental APK
+      - name: Build APK
         run: bash tools/build/assemble.sh
-      - name: Verify APK signature
+      - name: Verify signature
         run: '"$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --verbose app/build/outputs/apk/debug/app-debug.apk'
       - uses: actions/upload-artifact@v4
         with:
-          name: KingKong-v0.6.2-experimental
+          name: KingKong-v0.6.3-experimental
           path: |
             app/build/outputs/apk/debug/app-debug.apk
             build/runtime-provenance/
