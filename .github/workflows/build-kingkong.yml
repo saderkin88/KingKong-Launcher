@@ -108,9 +108,9 @@ jobs:
           s = s.replace('throw new IOException("Ссылка вне rootfs");', 'throw new IOException("Ссылка вне rootfs: "+p[1]+" -> "+p[2]);')
           p.write_text(s)
           p = Path('app/src/main/java/dev/pclauncher/MainActivity.java')
-          p.write_text(p.read_text().replace('v0.5.0', 'v0.6.1'))
+          p.write_text(p.read_text().replace('v0.5.0', 'v0.6.2'))
           p = Path('app/build.gradle')
-          p.write_text(p.read_text().replace('versionCode 6', 'versionCode 7').replace('0.6.0-kingkong', '0.6.1-kingkong'))
+          p.write_text(p.read_text().replace('versionCode 6', 'versionCode 8').replace('0.6.0-kingkong', '0.6.2-kingkong'))
           PYFIX
           cat > /tmp/RootfsInstallTest.java <<'JAVA'
           import dev.pclauncher.core.RuntimePack;
@@ -136,6 +136,31 @@ jobs:
           javac -d /tmp/pcl-classes app/src/main/java/dev/pclauncher/core/*.java tests/RuntimeTest.java /tmp/RootfsInstallTest.java
           java -cp /tmp/pcl-classes RuntimeTest
           java -cp /tmp/pcl-classes RootfsInstallTest build/guest/rootfs.zip
+      - name: Enable Android PE64 diagnostics
+        run: |
+          python3 - <<'PYFIX'
+          from pathlib import Path
+          p = Path('app/src/main/java/dev/pclauncher/core/RuntimeCommand.java')
+          s = p.read_text()
+          old = 'Collections.addAll(cmd,BOX,WINE,guest);'
+          assert s.count(old) == 1
+          new = 'cmd.set(cmd.indexOf("WINEDEBUG=-all"),"WINEDEBUG=-all,err+all,warn+module,+seh");Collections.addAll(cmd,"BOX64_LOG=1","BOX64_DLSYM_ERROR=1","BOX64_SHOWSEGV=1","BOX64_NOBANNER=0");' + old
+          p.write_text(s.replace(old,new))
+          p = Path('app/src/main/java/dev/pclauncher/RuntimeManager.java')
+          s = p.read_text()
+          old = 'Process p=pb.start();'
+          assert s.count(old) == 1
+          new = 'try(FileWriter w=new FileWriter(log,true)){w.write("\\nRUN: "+cmd+"\\n");}' + old
+          s = s.replace(old,new)
+          old = 'return p.exitValue();'
+          assert s.count(old) == 1
+          new = 'int exit=p.exitValue();try(FileWriter w=new FileWriter(log,true)){w.write("\\nEXIT: "+exit+"\\n");}return exit;'
+          p.write_text(s.replace(old,new))
+          PYFIX
+          mkdir -p /tmp/pcl-classes
+          javac -d /tmp/pcl-classes app/src/main/java/dev/pclauncher/core/*.java tests/RuntimeTest.java tests/SmokeTest.java
+          java -cp /tmp/pcl-classes RuntimeTest
+          java -cp /tmp/pcl-classes SmokeTest
       - name: Android toolchain
         run: sdkmanager 'platforms;android-35' 'build-tools;35.0.0' 'ndk;28.2.13676358'
       - name: Build experimental APK
@@ -144,7 +169,7 @@ jobs:
         run: '"$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --verbose app/build/outputs/apk/debug/app-debug.apk'
       - uses: actions/upload-artifact@v4
         with:
-          name: KingKong-v0.6.1-experimental
+          name: KingKong-v0.6.2-experimental
           path: |
             app/build/outputs/apk/debug/app-debug.apk
             build/runtime-provenance/
