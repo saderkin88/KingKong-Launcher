@@ -4,7 +4,54 @@ on:
 permissions:
   contents: read
 jobs:
+  wine:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - name: Build patched Wine 10.0
+        run: |
+          mkdir -p wine-out
+          cat > wine-out/build.sh <<'SH'
+          set -eux
+          apt-get update
+          apt-get install -y --no-install-recommends ca-certificates git build-essential python3 flex bison pkg-config xz-utils gcc-mingw-w64-x86-64 libfreetype-dev libfontconfig1-dev libx11-dev libxext-dev libxrender-dev libxrandr-dev libxi-dev libxcursor-dev libxinerama-dev libxcomposite-dev libxfixes-dev libxxf86vm-dev libgl-dev libgnutls28-dev libasound2-dev libpulse-dev libvulkan-dev libunwind-dev libdbus-1-dev libudev-dev libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev
+          git clone --depth 1 --branch wine-10.0 https://github.com/wine-mirror/wine.git /src
+          cd /src
+          git rev-parse HEAD > /out/wine-commit.txt
+          python3 - <<'PY'
+          from pathlib import Path
+          p=Path('dlls/ntdll/unix/virtual.c')
+          s=p.read_text()
+          old='if (!removable || (flags & MAP_SHARED))'
+          assert s.count(old)==1
+          new='if ((!removable || (flags & MAP_SHARED)) && !((view->protect & SEC_IMAGE) && (flags & MAP_PRIVATE)))'
+          s=s.replace(old,new)
+          old='if (!size) return STATUS_INVALID_IMAGE_FORMAT;\n    if (!*removable)'
+          assert s.count(old)==1
+          new='if (!size) return STATUS_INVALID_IMAGE_FORMAT;\n    *removable = TRUE;\n    if (!*removable)'
+          p.write_text(s.replace(old,new))
+          PY
+          git diff > /out/wine-pe.patch
+          mkdir /build
+          cd /build
+          CFLAGS="-O2 -g0" /src/configure --prefix=/opt/wine --enable-win64 --disable-tests
+          make -j"$(nproc)"
+          make install DESTDIR=/stage
+          test -x /stage/opt/wine/bin/wine64
+          test -x /stage/opt/wine/bin/wineserver
+          tar -C /stage/opt/wine -cJf /out/wine-patched.tar.xz .
+          cd /out
+          sha256sum wine-patched.tar.xz > wine-sha256.txt
+          SH
+          docker run --rm -v "$PWD/wine-out:/out" debian:bookworm-slim bash /out/build.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: KingKong-patched-wine
+          path: wine-out/
+          compression-level: 0
+
   guest:
+    needs: wine
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 90
     steps:
@@ -13,34 +60,76 @@ jobs:
         run: |
           unzip -q PCGameLauncher-v0.6.0-KingKong-source.zip -d /tmp/kingkong-project
           cp -a /tmp/kingkong-project/PCGameLauncher-v0.6.0-KingKong/. .
-      - name: Fix Box64
+      - uses: actions/download-artifact@v4
+        with:
+          name: KingKong-patched-wine
+          path: tools/build/patched-wine
+      - name: Fix Box64 and install patched Wine
         run: |
           sed -i '/^COPY --from=boxbuild .*box64-LICENSE/a COPY --from=boxbuild /src/box64/x64lib/ /usr/lib/box64-x86_64-linux-gnu/' tools/build/Dockerfile
           sed -i 's/-e WINEDEBUG=-all/-e WINEDEBUG=-all -e BOX64_LOG=1 -e BOX64_DLSYM_ERROR=1 -e BOX64_LD_LIBRARY_PATH=\/usr\/lib\/box64-x86_64-linux-gnu:\/opt\/wine\/lib\/wine\/x86_64-unix/' tools/build/build-guest.sh
-      - name: Upgrade Wine to 10.0
-        run: |
-          cat >> tools/build/Dockerfile <<'DOCKER'
-
-          RUN set -eux; \
-              curl -fL --retry 3 https://github.com/Kron4ek/Wine-Builds/releases/download/10.0/wine-10.0-amd64.tar.xz -o /tmp/wine10.tar.xz; \
-              echo 'a2b6ae3253736a13162c7c505f69b1c6076432c3ba64b54e1b923613ebdab698  /tmp/wine10.tar.xz' | sha256sum -c -; \
-              rm -rf /opt/wine; \
-              mkdir -p /opt/wine; \
-              tar -xJf /tmp/wine10.tar.xz -C /opt/wine --strip-components=1; \
-              test -f /opt/wine/bin/wine64; \
-              rm /tmp/wine10.tar.xz
-          DOCKER
+          cd tools/build/patched-wine
+          sha256sum -c wine-sha256.txt
+          cd ../../..
+          cat > tools/build/memprobe.c <<'C'
+          #include <stdio.h>
+          #include <stdlib.h>
+          #include <unistd.h>
+          #include <sys/mman.h>
+          #include <errno.h>
+          #include <string.h>
+          static void check(const char *name,int fd,int flags){
+              size_t n=sysconf(_SC_PAGESIZE);
+              void *p=mmap(NULL,n,PROT_READ|PROT_WRITE,flags,fd,0);
+              if(p==MAP_FAILED){
+                  printf("MEMPROBE %s: %s\n",name,strerror(errno));
+                  return;
+              }
+              ((volatile char*)p)[0]=1;
+              int r=mprotect(p,n,PROT_READ|PROT_EXEC);
+              printf("MEMPROBE %s RW->RX: %s\n",name,r==0?"OK":strerror(errno));
+              munmap(p,n);
+          }
+          int main(void){
+              char path[]="/tmp/pcl-memory-XXXXXX";
+              int fd=mkstemp(path);
+              if(fd>=0){
+                  if(ftruncate(fd,sysconf(_SC_PAGESIZE))==0)
+                      check("private-file",fd,MAP_PRIVATE);
+                  close(fd);
+                  unlink(path);
+              }
+              check("anonymous",-1,MAP_PRIVATE|MAP_ANONYMOUS);
+              return 0;
+          }
+          C
+          python3 - <<'PY'
+          from pathlib import Path
+          p=Path('tools/build/Dockerfile')
+          s=p.read_text()
+          old='\nFROM debian:bookworm-slim\n'
+          assert s.count(old)==1
+          s=s.replace(old,'\nCOPY memprobe.c /tmp/memprobe.c\nRUN gcc -O2 /tmp/memprobe.c -o /tmp/pcl-memprobe\n'+old)
+          start=s.index('RUN mkdir -p /opt/wine /mnt/game /wineprefix')
+          s=s[:start]+'''COPY patched-wine/wine-patched.tar.xz /tmp/wine.tar.xz
+          COPY patched-wine/wine-pe.patch /usr/local/share/pcl-wine-pe.patch
+          COPY patched-wine/wine-commit.txt /usr/local/share/pcl-wine-commit.txt
+          COPY --from=boxbuild /tmp/pcl-memprobe /usr/local/bin/pcl-memprobe
+          RUN mkdir -p /opt/wine /mnt/game /wineprefix && tar -xJf /tmp/wine.tar.xz -C /opt/wine && rm /tmp/wine.tar.xz && test -x /opt/wine/bin/wine64 && test -x /opt/wine/bin/wineserver && /usr/local/bin/box64 --version && dpkg-query -W > /usr/local/share/pcl-packages.txt
+          '''
+          p.write_text(s)
+          PY
       - name: Fix rootfs packer
         run: |
-          python3 - <<'PYFIX'
+          python3 - <<'PY'
           from pathlib import Path
-          p = Path('tools/pack_rootfs.py')
-          s = p.read_text()
-          old = '            rel=f.relative_to(root).as_posix()\n'
-          assert s.count(old) == 1
-          extra = "            if rel.startswith('var/lib/dpkg/info/') and ':' in rel:\n                continue\n"
+          p=Path('tools/pack_rootfs.py')
+          s=p.read_text()
+          old='            rel=f.relative_to(root).as_posix()\n'
+          assert s.count(old)==1
+          extra="            if rel.startswith('var/lib/dpkg/info/') and ':' in rel:\n                continue\n"
           p.write_text(s.replace(old,old+extra))
-          PYFIX
+          PY
       - name: Build and test ARM64 guest
         run: bash tools/build/build-guest.sh
       - uses: actions/upload-artifact@v4
@@ -55,6 +144,7 @@ jobs:
           path: build/guest/
           compression-level: 0
           if-no-files-found: error
+
   apk:
     needs: guest
     runs-on: ubuntu-24.04
@@ -82,37 +172,41 @@ jobs:
           packages: ''
       - name: Patch Android launcher
         run: |
-          python3 - <<'PYFIX'
+          python3 - <<'PY'
           from pathlib import Path
-          p = Path('app/src/main/java/dev/pclauncher/core/RuntimeCommand.java')
-          s = p.read_text()
-          old = '"BOX64_PATH=/opt/wine/bin:/usr/local/bin:/usr/bin:/bin"'
-          assert s.count(old) == 1
-          new = old + ',"BOX64_LD_LIBRARY_PATH=/usr/lib/box64-x86_64-linux-gnu:/opt/wine/lib/wine/x86_64-unix"'
-          s = s.replace(old,new)
-          old = 'Collections.addAll(cmd,BOX,WINE,guest);'
-          assert s.count(old) == 1
-          new = 'cmd.set(cmd.indexOf("WINEDEBUG=-all"),"WINEDEBUG=-all,err+all,warn+module,+seh");Collections.addAll(cmd,"BOX64_LOG=1","BOX64_DLSYM_ERROR=1","BOX64_SHOWSEGV=1","BOX64_NOBANNER=0");' + old
+          p=Path('app/src/main/java/dev/pclauncher/core/RuntimeCommand.java')
+          s=p.read_text()
+          old='"BOX64_PATH=/opt/wine/bin:/usr/local/bin:/usr/bin:/bin"'
+          assert s.count(old)==1
+          new=old+',"BOX64_LD_LIBRARY_PATH=/usr/lib/box64-x86_64-linux-gnu:/opt/wine/lib/wine/x86_64-unix"'
+          s=s.replace(old,new)
+          old='Collections.addAll(cmd,BOX,WINE,guest);'
+          assert s.count(old)==1
+          new='cmd.set(cmd.indexOf("WINEDEBUG=-all"),"WINEDEBUG=-all,err+all,warn+module,+seh");Collections.addAll(cmd,"BOX64_LOG=1","BOX64_DLSYM_ERROR=1","BOX64_SHOWSEGV=1");'+old
           p.write_text(s.replace(old,new))
-          p = Path('app/src/main/java/dev/pclauncher/core/RuntimePack.java')
-          s = p.read_text()
-          old = 'stage.toPath().toAbsolutePath().normalize()'
-          assert s.count(old) == 1
+          p=Path('app/src/main/java/dev/pclauncher/core/RuntimePack.java')
+          s=p.read_text()
+          old='stage.toPath().toAbsolutePath().normalize()'
+          assert s.count(old)==1
           p.write_text(s.replace(old,'stage.getCanonicalFile().toPath().normalize()'))
-          p = Path('app/src/main/java/dev/pclauncher/RuntimeManager.java')
-          s = p.read_text()
-          old = 'Process p=pb.start();'
-          assert s.count(old) == 1
-          s = s.replace(old,'try(FileWriter w=new FileWriter(log,true)){w.write("\\nRUN: "+cmd+"\\n");}'+old)
-          old = 'return p.exitValue();'
-          assert s.count(old) == 1
-          s = s.replace(old,'int exit=p.exitValue();try(FileWriter w=new FileWriter(log,true)){w.write("\\nEXIT: "+exit+"\\n");}return exit;')
-          p.write_text(s)
-          p = Path('app/src/main/java/dev/pclauncher/MainActivity.java')
-          p.write_text(p.read_text().replace('v0.5.0','v0.6.3'))
-          p = Path('app/build.gradle')
-          p.write_text(p.read_text().replace('versionCode 6','versionCode 9').replace('0.6.0-kingkong','0.6.3-kingkong'))
-          PYFIX
+          p=Path('app/src/main/java/dev/pclauncher/RuntimeManager.java')
+          s=p.read_text()
+          s=s.replace('"runtime-v1"','"runtime-v064"')
+          old='Process p=pb.start();'
+          assert s.count(old)==1
+          s=s.replace(old,'try(FileWriter w=new FileWriter(log,true)){w.write("\\nRUN: "+cmd+"\\n");}'+old)
+          old='return p.exitValue();'
+          assert s.count(old)==1
+          s=s.replace(old,'int exit=p.exitValue();try(FileWriter w=new FileWriter(log,true)){w.write("\\nEXIT: "+exit+"\\n");}return exit;')
+          old='long offset=log.length();'
+          assert s.count(old)==1
+          new='List<String> memory=RuntimeCommand.base(proot,root,null,null,"/");memory.add("/usr/local/bin/pcl-memprobe");run(memory,30);'+old
+          p.write_text(s.replace(old,new))
+          p=Path('app/src/main/java/dev/pclauncher/MainActivity.java')
+          p.write_text(p.read_text().replace('v0.5.0','v0.6.4'))
+          p=Path('app/build.gradle')
+          p.write_text(p.read_text().replace('versionCode 6','versionCode 10').replace('0.6.0-kingkong','0.6.4-kingkong'))
+          PY
       - name: Test Android runtime
         run: |
           mkdir -p /tmp/pcl-classes
@@ -127,7 +221,7 @@ jobs:
         run: '"$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --verbose app/build/outputs/apk/debug/app-debug.apk'
       - uses: actions/upload-artifact@v4
         with:
-          name: KingKong-v0.6.3-experimental
+          name: KingKong-v0.6.4-experimental
           path: |
             app/build/outputs/apk/debug/app-debug.apk
             build/runtime-provenance/
