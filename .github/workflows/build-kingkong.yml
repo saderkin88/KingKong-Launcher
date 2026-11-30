@@ -1,0 +1,63 @@
+name: Build KingKong experimental APK
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  guest:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - name: Extract project archive
+        run: |
+          unzip -q PCGameLauncher-v0.6.0-KingKong-source.zip -d /tmp/kingkong-project
+          cp -a /tmp/kingkong-project/PCGameLauncher-v0.6.0-KingKong/. .
+      - name: Build native ARM64 guest and execute Windows PE64
+        run: bash tools/build/build-guest.sh
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: KingKong-guest-test-log
+          path: build/guest/pe64.log
+          if-no-files-found: warn
+      - uses: actions/upload-artifact@v4
+        with:
+          name: KingKong-tested-guest
+          path: build/guest/
+          compression-level: 0
+          if-no-files-found: error
+  apk:
+    needs: guest
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - name: Extract project archive
+        run: |
+          unzip -q PCGameLauncher-v0.6.0-KingKong-source.zip -d /tmp/kingkong-project
+          cp -a /tmp/kingkong-project/PCGameLauncher-v0.6.0-KingKong/. .
+      - uses: actions/download-artifact@v4
+        with:
+          name: KingKong-tested-guest
+          path: build/guest
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+      - name: Android toolchain
+        run: sdkmanager 'platforms;android-35' 'build-tools;35.0.0' 'ndk;28.2.13676358'
+      - name: Build experimental APK
+        run: bash tools/build/assemble.sh
+      - name: Verify APK signature
+        run: '"$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --verbose app/build/outputs/apk/debug/app-debug.apk'
+      - uses: actions/upload-artifact@v4
+        with:
+          name: KingKong-v0.6.0-experimental
+          path: |
+            app/build/outputs/apk/debug/app-debug.apk
+            build/runtime-provenance/
+          if-no-files-found: error
