@@ -96,6 +96,46 @@ jobs:
         with:
           cmdline-tools-version: '12266719'
           packages: ''
+      - name: Fix and test Android rootfs extraction
+        run: |
+          python3 - <<'PYFIX'
+          from pathlib import Path
+          p = Path('app/src/main/java/dev/pclauncher/core/RuntimePack.java')
+          s = p.read_text()
+          old = 'stage.toPath().toAbsolutePath().normalize()'
+          assert s.count(old) == 1
+          s = s.replace(old, 'stage.getCanonicalFile().toPath().normalize()')
+          s = s.replace('throw new IOException("Ссылка вне rootfs");', 'throw new IOException("Ссылка вне rootfs: "+p[1]+" -> "+p[2]);')
+          p.write_text(s)
+          p = Path('app/src/main/java/dev/pclauncher/MainActivity.java')
+          p.write_text(p.read_text().replace('v0.5.0', 'v0.6.1'))
+          p = Path('app/build.gradle')
+          p.write_text(p.read_text().replace('versionCode 6', 'versionCode 7').replace('0.6.0-kingkong', '0.6.1-kingkong'))
+          PYFIX
+          cat > /tmp/RootfsInstallTest.java <<'JAVA'
+          import dev.pclauncher.core.RuntimePack;
+          import java.io.*;
+          import java.nio.file.*;
+          import java.util.zip.*;
+          public class RootfsInstallTest {
+            public static void main(String[] args) throws Exception {
+              Path tmp=Files.createTempDirectory("rootfs-test");
+              try {
+                Path real=Files.createDirectory(tmp.resolve("real"));
+                Path alias=Files.createSymbolicLink(tmp.resolve("alias"),real);
+                Path stage=Files.createDirectory(alias.resolve("stage"));
+                try(InputStream in=Files.newInputStream(Path.of(args[0]))) {
+                  RuntimePack.install(in,stage.toFile());
+                }
+                System.out.println("PASS rootfs install through aliased parent");
+              } finally { RuntimePack.deleteTree(tmp.toFile()); }
+            }
+          }
+          JAVA
+          mkdir -p /tmp/pcl-classes
+          javac -d /tmp/pcl-classes app/src/main/java/dev/pclauncher/core/*.java tests/RuntimeTest.java /tmp/RootfsInstallTest.java
+          java -cp /tmp/pcl-classes RuntimeTest
+          java -cp /tmp/pcl-classes RootfsInstallTest build/guest/rootfs.zip
       - name: Android toolchain
         run: sdkmanager 'platforms;android-35' 'build-tools;35.0.0' 'ndk;28.2.13676358'
       - name: Build experimental APK
@@ -104,7 +144,7 @@ jobs:
         run: '"$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --verbose app/build/outputs/apk/debug/app-debug.apk'
       - uses: actions/upload-artifact@v4
         with:
-          name: KingKong-v0.6.0-experimental
+          name: KingKong-v0.6.1-experimental
           path: |
             app/build/outputs/apk/debug/app-debug.apk
             build/runtime-provenance/
