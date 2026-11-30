@@ -1,0 +1,185 @@
+name: Build CSA Extractor
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: android-actions/setup-android@v4
+        with:
+          cmdline-tools-version: '12266719'
+          packages: ''
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+      - name: Prepare project
+        run: |
+          mkdir -p app/src/main/java/dev/csa
+          echo "pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }" > settings.gradle
+          echo "dependencyResolutionManagement { repositories { google(); mavenCentral() } }" >> settings.gradle
+          echo "include ':app'" >> settings.gradle
+          cat > app/build.gradle <<'EOF'
+          plugins {
+            id 'com.android.application' version '8.7.3'
+          }
+          android {
+            namespace 'dev.csa'
+            compileSdk 35
+            defaultConfig {
+              applicationId 'dev.csa'
+              minSdk 26
+              targetSdk 32
+              versionCode 1
+              versionName '0.1.0'
+            }
+          }
+          EOF
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+            <application android:label="CSA Extractor" android:theme="@android:style/Theme.Material.NoActionBar">
+              <activity android:name=".MainActivity" android:exported="true">
+                <intent-filter>
+                  <action android:name="android.intent.action.MAIN"/>
+                  <category android:name="android.intent.category.LAUNCHER"/>
+                </intent-filter>
+              </activity>
+            </application>
+          </manifest>
+          EOF
+          cat > app/src/main/java/dev/csa/MainActivity.java <<'EOF'
+          package dev.csa;
+          import android.app.*;
+          import android.os.*;
+          import android.content.*;
+          import android.net.Uri;
+          import android.widget.*;
+          import java.io.*;
+          import java.util.*;
+          import java.util.zip.*;
+
+          public class MainActivity extends Activity {
+            TextView status;
+            Button button;
+            Uri source;
+
+            public void onCreate(Bundle b) {
+              super.onCreate(b);
+              LinearLayout l = new LinearLayout(this);
+              l.setOrientation(1);
+              l.setPadding(24,24,24,24);
+              status = new TextView(this);
+              status.setText("Nosferatu CSA Extractor\nВыберите pack.csa");
+              button = new Button(this);
+              button.setText("Выбрать CSA");
+              l.addView(status);
+              l.addView(button);
+              setContentView(l);
+              button.setOnClickListener(v -> {
+                Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+                i.setType("*/*");
+                i.addCategory(Intent.CATEGORY_OPENABLE);
+                startActivityForResult(i,1);
+              });
+            }
+
+            protected void onActivityResult(int r,int c,Intent d) {
+              super.onActivityResult(r,c,d);
+              if(c != RESULT_OK || d == null) return;
+              if(r == 1) {
+                source = d.getData();
+                Intent i = new Intent(Intent.ACTION_CREATE_DOCUMENT);
+                i.setType("application/zip");
+                i.addCategory(Intent.CATEGORY_OPENABLE);
+                i.putExtra(Intent.EXTRA_TITLE,"Nosferatu-resources.zip");
+                startActivityForResult(i,2);
+              } else if(r == 2 && source != null) {
+                Uri dest = d.getData();
+                button.setEnabled(false);
+                new Thread(() -> extract(dest)).start();
+              }
+            }
+
+            long u32(RandomAccessFile f) throws IOException {
+              return Integer.toUnsignedLong(Integer.reverseBytes(f.readInt()));
+            }
+
+            void message(String s) {
+              runOnUiThread(() -> status.setText(s));
+            }
+
+            void extract(Uri dest) {
+              File temp = null;
+              try {
+                message("Чтение архива...");
+                temp = File.createTempFile("csa",".tmp",getCacheDir());
+                try(InputStream in = getContentResolver().openInputStream(source);
+                    OutputStream out = new FileOutputStream(temp)) {
+                  byte[] buf = new byte[65536];
+                  int n;
+                  while((n = in.read(buf)) != -1) out.write(buf,0,n);
+                }
+                try(RandomAccessFile f = new RandomAccessFile(temp,"r")) {
+                  if(f.readInt() != 0x4745454B)
+                    throw new IOException("Неизвестный формат CSA");
+                  f.seek(16);
+                  long count = u32(f);
+                  long end = 20 + count * 136;
+                  if(count > 500000 || end > f.length())
+                    throw new IOException("Ошибка таблицы CSA");
+                  HashSet<String> seen = new HashSet<>();
+                  try(ZipOutputStream z = new ZipOutputStream(
+                      getContentResolver().openOutputStream(dest))) {
+                    z.setLevel(0);
+                    byte[] buf = new byte[65536];
+                    for(int i=0;i<count;i++) {
+                      f.seek(20L+i*136L);
+                      long off=u32(f), size=u32(f);
+                      byte[] raw=new byte[128];
+                      f.readFully(raw);
+                      int len=0;
+                      while(len<128 && raw[len]!=0) len++;
+                      String name=new String(raw,0,len,"ISO-8859-1").replace('\\','/');
+                      if(name.isEmpty() || name.startsWith("/") ||
+                         name.contains(":") ||
+                         Arrays.asList(name.split("/")).contains("..") ||
+                         !seen.add(name))
+                        throw new IOException("Недопустимый путь: "+name);
+                      if(off<end || off+size>f.length())
+                        throw new IOException("Ошибка размера: "+name);
+                      f.seek(off);
+                      z.putNextEntry(new ZipEntry(name));
+                      while(size>0) {
+                        int n=(int)Math.min(size,buf.length);
+                        f.readFully(buf,0,n);
+                        z.write(buf,0,n);
+                        size-=n;
+                      }
+                      z.closeEntry();
+                      if(i%50==0) message("Файлы: "+(i+1)+" / "+count);
+                    }
+                  }
+                  message("Готово! Извлечено файлов: "+count);
+                }
+              } catch(Exception e) {
+                message("Ошибка: "+e.toString());
+              } finally {
+                if(temp!=null) temp.delete();
+                runOnUiThread(() -> button.setEnabled(true));
+              }
+            }
+          }
+          EOF
+      - name: Build APK
+        run: |
+          sdkmanager 'platforms;android-35' 'build-tools;35.0.0'
+          gradle assembleDebug
+      - uses: actions/upload-artifact@v4
+        with:
+          name: CSA-Extractor-v0.1.0
+          path: app/build/outputs/apk/debug/app-debug.apk
